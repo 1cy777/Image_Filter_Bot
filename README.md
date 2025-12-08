@@ -1,4 +1,4 @@
-# Image Filter Bot
+# Image Filter Bot (NSFW - to SFW(Almost :| ))
 
 Цей бот призначений для фільтрації зображень у Telegram з використанням SauceNAO та інших сервісів (Danbooru, Gelbooru, Yandere). Він перевіряє зображення на наявність дублікатів або небажаного контенту та може надсилати сповіщення у Discord.
 
