@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual Environment
+.venv/
+venv/
+env/
+
+# Environment Variables (Secrets)
+.env
+
+# IDE settings
+.idea/
+.vscode/
+
+# Logs
+logs/
+*.log
+
+# Telethon Sessions (Sensitive!)
+*.session
+*.session-journal
+
+# Data folders (if they contain downloaded content)
+data/inbox/
+# Keep the data folder itself, but ignore content inside if needed, or just specific files
+# data/*
+# !data/.gitkeep
+
+# OS generated files
+Thumbs.db
+Desktop.ini
