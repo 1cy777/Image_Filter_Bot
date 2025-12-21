@@ -52,16 +52,57 @@ DISCORD_MOD = os.getenv("DISCORD_WEBHOOK_MOD", "")
 # Logging
 LOGDIR = Path("logs")
 LOGDIR.mkdir(parents=True, exist_ok=True)
+_LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
 logging.basicConfig(
     filename=LOGDIR / "telethon_bot.log",
     level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s"
+    format=_LOG_FORMAT,
 )
 log = logging.getLogger("telethon_bot")
+
+# Also log to console so it doesn't look "stuck"
+try:
+    _console = logging.StreamHandler()
+    _console.setLevel(logging.INFO)
+    _console.setFormatter(logging.Formatter(_LOG_FORMAT))
+    root_logger = logging.getLogger()
+    if not any(isinstance(h, logging.StreamHandler) for h in root_logger.handlers):
+        root_logger.addHandler(_console)
+except Exception:
+    pass
 
 # Ensure dirs
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+
+def _redact(val: str) -> str:
+    v = (val or "").strip()
+    if not v:
+        return "<empty>"
+    if len(v) <= 8:
+        return "***"
+    return f"***{v[-4:]}"
+
+
+def preflight_print():
+    """Print a minimal, non-secret startup summary (helps when bot seems idle)."""
+    try:
+        from src.settings import SAUCE_API_KEY
+    except Exception:
+        SAUCE_API_KEY = ""
+
+    log.info("=== Preflight ===")
+    log.info("TELEGRAM_SOURCE_CHAT=%s", SOURCE_CHAT or "<empty>")
+    log.info("SESSION_FILE=%s", str(SESSION_FILE))
+    log.info("DOWNLOAD_DIR=%s", str(DOWNLOAD_DIR))
+    log.info("TG_QUEUE_DB=%s", str(DB_PATH))
+    log.info("DISCORD_WEBHOOK_OK=%s", _redact(DISCORD_OK))
+    log.info("DISCORD_WEBHOOK_MOD=%s", _redact(DISCORD_MOD))
+    log.info("SAUCE_API_KEY=%s", _redact(SAUCE_API_KEY))
+    log.info("BATCH_SIZE=%s BATCH_INTERVAL_HOURS=%s", BATCH_SIZE, BATCH_INTERVAL_HOURS)
+    log.info("SAUCE_GLOBAL_DELAY_SEC=%s FILTER_COOLDOWN_SEC=%s", SAUCE_GLOBAL_DELAY_SEC, FILTER_COOLDOWN)
+    log.info("=================")
 
 # ---- DB: processed messages + queue + meta ----
 def init_db(conn: sqlite3.Connection):
@@ -141,7 +182,7 @@ class SauceThrottle:
         if len(self.requests) >= self.daily_limit:
             next_ok = self.requests[0] + self.window_sec
             wait_for = max(0, next_ok - now)
-            print(f"[SAUCE] Daily limit hit, sleeping for {wait_for / 3600:.2f}h")
+            log.warning("[SAUCE] Daily limit hit, sleeping for %.2fh", wait_for / 3600.0)
             time.sleep(wait_for)
         self.requests.append(now)
 
@@ -182,7 +223,9 @@ async def run_filter(path: str):
             await asyncio.to_thread(sauce_gate.enforce_daily_limit)
 
             # NEW: глобальна пауза між зверненнями до SauceNAO (~15 хв + джитер)
-            await asyncio.sleep(SAUCE_GLOBAL_DELAY_SEC + random.uniform(1.0, 5.0))
+            delay = SAUCE_GLOBAL_DELAY_SEC + random.uniform(1.0, 5.0)
+            log.info("[SAUCE] Global delay before request: %.1fs", delay)
+            await asyncio.sleep(delay)
 
             try:
                 res = await asyncio.to_thread(filter_core.filter_image, path, True)
@@ -272,6 +315,7 @@ async def batch_sender_task(conn: sqlite3.Connection):
         try:
             now = time.time()
             size = queue_size(conn)
+            log.debug("Batch sender idle: queue_size=%s last_send_age=%.1fs", size, (now - last_send) if last_send else -1.0)
             if size >= BATCH_SIZE or (size > 0 and (now - last_send) >= interval_sec):
                 batch = dequeue_batch(conn, BATCH_SIZE)
                 if batch:
@@ -429,9 +473,18 @@ except Exception:
 
 # ---- Entrypoint ----
 async def main():
+    preflight_print()
+
     if not API_ID or not API_HASH:
         print("TELEGRAM_API_ID / TELEGRAM_API_HASH not set in env")
         return
+
+    if not SOURCE_CHAT:
+        print("TELEGRAM_SOURCE_CHAT not set in env")
+        return
+
+    if not (DISCORD_OK or DISCORD_MOD):
+        log.warning("No Discord webhooks set (DISCORD_WEBHOOK_OK / DISCORD_WEBHOOK_MOD). Bot will run but nothing will be sent to Discord.")
 
     client = TelegramClient(str(SESSION_FILE), API_ID, API_HASH)
     await client.start()

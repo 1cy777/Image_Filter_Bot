@@ -3,6 +3,9 @@ __pycache__/
 *.py[cod]
 *$py.class
 
+# Pytest
+.pytest_cache/
+
 # Virtual Environment
 .venv/
 venv/
@@ -25,6 +28,13 @@ logs/
 
 # Data folders (if they contain downloaded content)
 data/inbox/
+# Local sqlite / cache / queue artifacts
+data/*.db
+data/*.sqlite
+data/*.sqlite3
+data/*-journal
+data/*-wal
+data/*-shm
 # Keep the data folder itself, but ignore content inside if needed, or just specific files
 # data/*
 # !data/.gitkeep

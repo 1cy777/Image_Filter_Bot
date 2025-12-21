@@ -13,7 +13,7 @@ from .settings import (
 from .sauce_direct import SauceClient, SauceQuotaError
 from .gelbooru_client import GelbooruClient
 from .yandere_client import YandereClient
-from .checker import split_lists_by_policy, filter_by_similarity  # реюз функцій
+from .policy_utils import split_lists_by_policy, filter_by_similarity
 
 log = logging.getLogger("telethon_bot")
 
