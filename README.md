@@ -33,11 +33,14 @@
     ```
 
 4.  **Налаштування:**
-    - Скопіюйте файл `.env.example` у `.env`:
-      ```bash
-      cp .env.example .env
-      ```
-    - Відкрийте `.env` та заповніть необхідні API ключі (SauceNAO, Telegram API ID/Hash, Discord Webhooks тощо).
+        - Скопіюйте файл `.env.example` у `.env`:
+            ```bash
+            # Windows (PowerShell)
+            Copy-Item .env.example .env
+            # Linux/macOS
+            cp .env.example .env
+            ```
+        - Відкрийте `.env` та заповніть необхідні API ключі (SauceNAO, Telegram API ID/Hash, Discord Webhooks тощо).
 
 ## Запуск
 

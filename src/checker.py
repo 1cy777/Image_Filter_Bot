@@ -8,6 +8,7 @@ from .sauce_direct import SauceClient, SauceQuotaError
 from .gelbooru_client import GelbooruClient
 from .danbooru_client import DanbooruClient
 from .yandere_client import YandereClient
+from .policy_utils import split_lists_by_policy, filter_by_similarity
 from .settings import (
     validate, SAUCE_API_KEY,
     GELBOORU_API_KEY, GELBOORU_USER_ID,
@@ -32,31 +33,7 @@ log = logging.getLogger("checker")
 def sha256_hex(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
-def split_lists_by_policy(tags):
-    """
-    Повертає (bad, grey) як списки пар (pattern, matched_tag).
-    - bad => стоп (чорний список)
-    - grey => мод-черга (сірий список)
-    """
-    tags = [t.lower() for t in tags]
-    bad  = [(b, t) for b in TAG_BLACKLIST for t in tags if b in t]
-    grey = [(g, t) for g in TAG_GREYLIST  for t in tags if g in t]
-    return bad, grey
-
-def filter_by_similarity(sn_results, threshold: float):
-    """Відсікає результати SauceNAO нижче threshold (якщо similarity присутня)."""
-    filtered = []
-    for r in sn_results:
-        sim = r.get("similarity")
-        if sim is None:
-            filtered.append(r)
-            continue
-        try:
-            if float(sim) >= threshold:
-                filtered.append(r)
-        except Exception:
-            filtered.append(r)
-    return filtered
+ # split_lists_by_policy/filter_by_similarity moved to src.policy_utils
 
 def parse_post_id(url: str, netloc: str) -> int | None:
     """
