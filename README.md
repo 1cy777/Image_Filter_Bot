@@ -1,5 +1,7 @@
 # Image Filter Bot
 
+[![CI](https://github.com/1cy777/Image_Filter_Bot/actions/workflows/ci.yml/badge.svg)](https://github.com/1cy777/Image_Filter_Bot/actions/workflows/ci.yml)
+
 Telegram image filtering bot based on SauceNAO and booru-style tag analysis.
 
 The bot scans images from a Telegram chat/channel (via Telethon user-session), tries to identify their source,
@@ -119,3 +121,13 @@ The author is not responsible for misuse or incorrect filtering results.
 ## License
 
 MIT — see LICENSE.
+
+---
+
+## Contributing
+
+PRs are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Security
+
+If you discover a security issue, please follow [SECURITY.md](SECURITY.md).
