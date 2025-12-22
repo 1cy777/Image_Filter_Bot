@@ -5,6 +5,8 @@ Thanks for considering contributing!
 ## Quick start (development)
 
 1. Fork the repo and create a feature branch from `dev`.
+  - The repository uses **linear history** on `main` (no merge commits).
+  - Please expect PRs to be merged via **Squash**.
 2. Create and activate a virtual environment.
 3. Install dependencies:
 
@@ -33,6 +35,11 @@ pytest -q
 - Explain **what** changed and **why**.
 - If behavior changes, describe the expected runtime impact.
 - Ensure CI is green.
+
+### Merge policy
+
+- `main` is intended to stay clean and linear.
+- Prefer opening PRs into `dev`; maintainers can then squash-merge into `main`.
 
 ## Reporting bugs
 
