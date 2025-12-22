@@ -12,6 +12,7 @@ Thanks for considering contributing!
 
 ```bash
 pip install -r requirements.txt
+pip install -r requirements-dev.txt
 ```
 
 4. Run tests:
