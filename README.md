@@ -1,6 +1,6 @@
 # Image Filter Bot
 
-[![CI](https://github.com/1cy777/Image_Filter_Bot/actions/workflows/ci.yml/badge.svg)](https://github.com/1cy777/Image_Filter_Bot/actions/workflows/ci.yml)
+[![CI](https://github.com/1cy777/Image_Filter_Bot/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/1cy777/Image_Filter_Bot/actions/workflows/ci.yml)
 
 Telegram image filtering bot based on SauceNAO and booru-style tag analysis.
 
@@ -33,7 +33,7 @@ Approved images can be forwarded to Discord via webhooks.
 1. **Clone the repository**
 
 ```bash
-git clone <YOUR_REPOSITORY_URL>
+git clone https://github.com/1cy777/Image_Filter_Bot.git
 cd image-filter-bot
 ```
 
@@ -41,10 +41,21 @@ cd image-filter-bot
 
 ```bash
 python -m venv .venv
+```
 
-# Windows
-.venv\Scripts\activate
+Activate it:
 
+```powershell
+# Windows (PowerShell)
+.venv\Scripts\Activate.ps1
+```
+
+```bat
+:: Windows (CMD)
+.venv\Scripts\activate.bat
+```
+
+```bash
 # Linux/macOS
 source .venv/bin/activate
 ```
