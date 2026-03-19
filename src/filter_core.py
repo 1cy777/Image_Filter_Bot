@@ -60,7 +60,12 @@ def parse_post_id(url: str, netloc: str) -> int | None:
                 return int(qs["id"][0])
             except Exception:
                 return None
-        m = re.search(r'/posts?[/=](\d+)', u.path)
+        m = re.search(r'/post(?:s)?[/0-9a-zA-Z]*(?:view|show)?[/=](\d+)', u.path)
+        if not m:
+            m = re.search(r'/post/(?:view|show)/(\d+)', u.path)
+        if not m:
+            m = re.search(r'/posts/(\d+)', u.path)
+            
         if m:
             return int(m.group(1))
         return None
