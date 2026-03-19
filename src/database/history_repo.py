@@ -25,3 +25,8 @@ class HistoryRepository:
                 (chat_id, msg_id)
             )
             return cur.fetchone() is not None
+    def get_total_processed(self) -> int:
+        with self.session.get_connection() as conn:
+            cur = conn.execute("SELECT COUNT(*) FROM processed")
+            row = cur.fetchone()
+            return row[0] if row else 0

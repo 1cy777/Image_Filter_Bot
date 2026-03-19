@@ -2,7 +2,8 @@
 from __future__ import annotations
 from typing import Dict
 from urllib.parse import urlparse, parse_qs
-import re, time, logging
+import re, time
+from loguru import logger
 from requests import HTTPError
 
 from .settings import (
@@ -17,14 +18,16 @@ from .yandere_client import YandereClient
 from .danbooru_client import DanbooruClient
 from .policy_utils import split_lists_by_policy, filter_by_similarity
 
-log = logging.getLogger("telethon_bot")
+# Setup loguru (will use caller context)
+# `log` is an alias to `logger` for backward compatibility in this file
+log = logger
 
 def _log_quota(sc: SauceClient, where: str):
     try:
         q = sc.get_quota_snapshot() or {}
         log.info(
-            "Sauce quota [%s]: short %s/%s, long %s/%s, min_sim=%s, status=%s, "
-            "hide=%s, dedupe=%s, numres=%s, testmode=%s, retry_after=%s",
+            "Sauce quota [{}]: short {}/{}, long {}/{}, min_sim={}, status={}, "
+            "hide={}, dedupe={}, numres={}, testmode={}, retry_after={}",
             where,
             q.get("short_remaining"), q.get("short_limit"),
             q.get("long_remaining"),  q.get("long_limit"),
@@ -151,7 +154,7 @@ def filter_image(source: str, is_file: bool) -> Dict:
                             }
                             break
                     except Exception as e:
-                        log.warning("Gelbooru API error for %s: %s", u, e)
+                        log.warning("Gelbooru API error for {}: {}", u, e)
                     time.sleep(0.4)
 
             # ---- DANBOORU ----
@@ -181,7 +184,7 @@ def filter_image(source: str, is_file: bool) -> Dict:
                             }
                             break
                     except Exception as e:
-                        log.warning("Danbooru API error for %s: %s", u, e)
+                        log.warning("Danbooru API error for {}: {}", u, e)
                     time.sleep(0.2)
 
             # ---- YANDERE ----
@@ -211,7 +214,7 @@ def filter_image(source: str, is_file: bool) -> Dict:
                             }
                             break
                     except Exception as e:
-                        log.warning("Yandere API error for %s: %s", u, e)
+                        log.warning("Yandere API error for {}: {}", u, e)
                     time.sleep(max(0.2, YANDERE_RATE_DELAY_SEC))
 
     # Fallback

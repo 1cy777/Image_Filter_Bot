@@ -3,7 +3,10 @@ import asyncio
 import logging
 import time
 import random
+import sys
+import uuid
 import aiohttp
+from aiohttp import web
 from pathlib import Path
 from typing import Optional, List
 from dotenv import load_dotenv
@@ -43,6 +46,21 @@ SAUCE_WINDOW_SEC = int(os.getenv("SAUCE_WINDOW_SEC", str(24 * 3600)))
 
 DISCORD_OK = os.getenv("DISCORD_WEBHOOK_OK", "")
 DISCORD_MOD = os.getenv("DISCORD_WEBHOOK_MOD", "")
+
+# Configure loguru format with trace_id
+logger.remove()
+logger.add(
+    sys.stderr, 
+    level="INFO", 
+    format="<green>{time:YYYY-MM-DD HH:mm:ss}</green> | <level>{level: <8}</level> | <cyan>{extra[trace_id]}</cyan> | <level>{message}</level>"
+)
+logger.add(
+    "logs/bot.log", 
+    level="INFO", 
+    rotation="10 MB", 
+    serialize=True
+)
+logger.configure(extra={"trace_id": "SYS"})
 
 # Migrate Python logging to loguru
 class InterceptHandler(logging.Handler):
@@ -173,21 +191,23 @@ async def batch_sender_task():
                 for item in batch:
                     file_path = item["file_path"]
                     item_id = item["id"]
-                    
-                    try:
-                        ok, error_msg = await send_file(ctx.http_session, DISCORD_OK, "", file_path)
-                        if ok:
-                            ctx.queue.mark_sent(item_id)
-                            logger.info(f"Successfully sent {file_path} (ID: {item_id})")
-                        else:
-                            ctx.queue.mark_failed(item_id, str(error_msg))
-                            logger.warning(f"Failed to send {file_path}. Returned to queue. Error: {error_msg}")
-                            
-                    except Exception as e:
-                        ctx.queue.mark_failed(item_id, str(e))
-                        logger.exception(f"Exception while sending {file_path}")
-                        
-                last_send = now
+                    trace_id = f"Q{item_id}_{uuid.uuid4().hex[:4]}"
+
+                    with logger.contextualize(trace_id=trace_id):
+                        try:
+                            ok, error_msg = await send_file(ctx.http_session, DISCORD_OK, "", file_path)
+                            if ok:
+                                ctx.queue.mark_sent(item_id)
+                                logger.info(f"Successfully sent {file_path} (ID: {item_id})")
+                            else:
+                                ctx.queue.mark_failed(item_id, str(error_msg))
+                                logger.warning(f"Failed to send {file_path}. Returned to queue. Error: {error_msg}")
+
+                        except Exception as e:
+                            ctx.queue.mark_failed(item_id, str(e))
+                            logger.exception(f"Exception while sending {file_path}")
+
+                    last_send = now
             await asyncio.sleep(10.0)
         except Exception as e:
             logger.exception(f"batch_sender failed: {e}")
@@ -317,7 +337,9 @@ async def catchup_worker(client: TelegramClient, source: str):
             found_any = False
             async for msg in iter_call:
                 found_any = True
-                await process_single_message(client, msg, entity)
+                trace_id = f"CT{getattr(msg, 'id', 0)}_{uuid.uuid4().hex[:4]}"
+                with logger.contextualize(trace_id=trace_id):
+                    await process_single_message(client, msg, entity)
                 ctx.meta.set_value(cursor_key, str(getattr(msg, "id", 0)))
                 
             if not found_any:
@@ -327,6 +349,33 @@ async def catchup_worker(client: TelegramClient, source: str):
         except Exception as e:
             logger.error(f"Catch-up worker error: {e}")
             await asyncio.sleep(60)
+
+# ---- Health / Metrics Server ----
+async def health_endpoint(request: web.Request) -> web.Response:
+    try:
+        queue_stats = ctx.queue.get_stats()
+        processed = ctx.history.get_total_processed()
+        return web.json_response({
+            "status": "ok",
+            "bot_alive": True,
+            "metrics": {
+                "processed_messages": processed,
+                "queue": queue_stats
+            }
+        })
+    except Exception as e:
+        return web.json_response({"status": "error", "error": str(e)}, status=500)
+
+async def start_health_server():
+    app = web.Application()
+    app.router.add_get('/health', health_endpoint)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    
+    port = int(os.getenv("HEALTH_PORT", "8080"))
+    site = web.TCPSite(runner, '0.0.0.0', port)
+    await site.start()
+    logger.info(f"Health and metrics server started on port {port}")
 
 async def main():
     if not API_ID or not API_HASH:
@@ -344,19 +393,22 @@ async def main():
     await client.start() # type: ignore
     logger.info("Telethon client authorized and connected.")
 
+    asyncio.create_task(start_health_server())
     asyncio.create_task(batch_sender_task())
     asyncio.create_task(catchup_worker(client, SOURCE_CHAT))
-    
+
     @client.on(events.NewMessage(chats=SOURCE_CHAT))
     async def live_handler(event):
-        logger.info(f"[LIVE] New message received: {event.message.id}")
-        try:
-            entity = await client.get_entity(SOURCE_CHAT)
-            if isinstance(entity, list):
-                entity = entity[0]
-            await process_single_message(client, event.message, entity)
-        except Exception as e:
-            logger.error(f"Live event error: {e}")
+        trace_id = f"TL{event.message.id}_{uuid.uuid4().hex[:4]}"
+        with logger.contextualize(trace_id=trace_id):
+            logger.info(f"[LIVE] New message received: {event.message.id}")
+            try:
+                entity = await client.get_entity(SOURCE_CHAT)
+                if isinstance(entity, list):
+                    entity = entity[0]
+                await process_single_message(client, event.message, entity)
+            except Exception as e:
+                logger.error(f"Live event error: {e}")
 
     logger.info("Started fully asynchronous pipeline (Bot + Queue + Catchup). Listening for updates...")
     await client.run_until_disconnected() # type: ignore

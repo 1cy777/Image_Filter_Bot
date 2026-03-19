@@ -85,3 +85,11 @@ class QueueRepository:
             """, (status, attempts, retry_at, str(error_msg), item_id))
             
             conn.commit()
+    def get_stats(self) -> Dict[str, int]:
+        with self.session.get_connection() as conn:
+            cursor = conn.execute("""
+                SELECT status, COUNT(*) as count 
+                FROM queue 
+                GROUP BY status
+            """)
+            return {row["status"]: row["count"] for row in cursor.fetchall()}

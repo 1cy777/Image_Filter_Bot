@@ -1,6 +1,7 @@
 ﻿# src/checker.py
-import argparse, hashlib, logging, os, re
+import argparse, hashlib, os, re, sys, uuid
 from urllib.parse import urlparse, parse_qs
+from loguru import logger
 
 from .discord_notify import send_text, send_image_url, send_file
 from .cache_db import SimpleCache
@@ -15,17 +16,17 @@ ROOT = os.path.dirname(os.path.dirname(__file__))
 LOGDIR = os.path.join(ROOT, "logs")
 os.makedirs(LOGDIR, exist_ok=True)
 
-logging.basicConfig(
-    filename=os.path.join(LOGDIR, "app.log"),
-    level=getattr(logging, LOG_LEVEL, logging.INFO),
-    format="%(asctime)s %(levelname)s %(message)s"
-)
-log = logging.getLogger(__name__)
+logger.remove()
+logger.add(sys.stderr, level=LOG_LEVEL, format="<green>{time:YYYY-MM-DD HH:mm:ss}</green> | <level>{level: <8}</level> | <cyan>{extra[trace_id]}</cyan> | <level>{message}</level>")
+logger.add(os.path.join(LOGDIR, "app.log"), level=LOG_LEVEL, rotation="10 MB", serialize=True)
+logger.configure(extra={"trace_id": "NO-TRACE"})
+
+log = logger
 
 def sha256_hex(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
-def main():
+def _main():
     validate()
 
     parser = argparse.ArgumentParser(description="Image filter checker")
@@ -71,7 +72,7 @@ def main():
     tags_accum = result.get("tags_found", [])
     
     print("FINAL:", decision)
-    log.info("SRC=%s DECISION=%s TRIGGER=%s TAGS_COUNT=%s", 
+    log.info("SRC={} DECISION={} TRIGGER={} TAGS_COUNT={}", 
              source, decision.get("reason"), decision.get("trigger_url"), len(tags_accum))
 
     if not args.no_post and (DISCORD_WEBHOOK_OK or DISCORD_WEBHOOK_MOD) and (args.force_post or not cached):
@@ -127,6 +128,11 @@ def main():
                     except Exception: pass
             else:
                 send_text(DISCORD_WEBHOOK_MOD, msg)
+
+def main():
+    trace_id = uuid.uuid4().hex[:8]
+    with logger.contextualize(trace_id=trace_id):
+        _main()
 
 if __name__ == "__main__":
     main()
