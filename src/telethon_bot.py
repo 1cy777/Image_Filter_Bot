@@ -1,25 +1,29 @@
-# telethon_bot.py
 import os
 import asyncio
-import sqlite3
 import logging
 import time
 import random
+import sys
+import uuid
+import aiohttp
+from aiohttp import web
 from pathlib import Path
 from typing import Optional, List
 from dotenv import load_dotenv
+from loguru import logger
 from requests import HTTPError
 
-from telethon import TelegramClient
+from telethon import TelegramClient, events
 from telethon.tl.types import MessageMediaPhoto, MessageMediaDocument
 from telethon.errors.rpcerrorlist import FileReferenceExpiredError
 
-# Локальні модулі
+# Local imports
 from src import filter_core
-from src.discord_notify import send_file, send_image_url
+from src.discord_notify import send_file, send_text
 from src.sauce_direct import SauceQuotaError
+from src.database import DatabaseSession, QueueRepository, HistoryRepository, MetaRepository
 
-# ---- Конфіг з .env ----
+# ---- Config from .env ----
 load_dotenv()
 
 API_ID = int(os.getenv("TELEGRAM_API_ID", "0"))
@@ -29,137 +33,61 @@ SOURCE_CHAT = os.getenv("TELEGRAM_SOURCE_CHAT", "").strip()
 DOWNLOAD_DIR = Path(os.getenv("TELEGRAM_DOWNLOAD_DIR", "data/inbox"))
 DB_PATH = Path(os.getenv("TG_QUEUE_DB", "data/tg_queue.db"))
 
-# Batching
 BATCH_SIZE = int(os.getenv("BATCH_SIZE", "5"))
 BATCH_INTERVAL_HOURS = float(os.getenv("BATCH_INTERVAL_HOURS", "3"))
 
-# Throttling
 FILTER_COOLDOWN = float(os.getenv("FILTER_COOLDOWN_SEC", "1.0"))
 SAUCE_RETRIES = int(os.getenv("SAUCE_RETRIES", "5"))
 SAUCE_BACKOFF_BASE = float(os.getenv("SAUCE_BACKOFF_BASE", "30"))
 SAUCE_BACKOFF_MAX  = float(os.getenv("SAUCE_BACKOFF_MAX",  "900"))
-
-# NEW: глобальна пауза між запитами до SauceNAO (≈15 хв із запасом під 95/доба)
 SAUCE_GLOBAL_DELAY_SEC = float(os.getenv("SAUCE_GLOBAL_DELAY_SEC", "910"))
-# NEW: ковзна квота (щоб не вискакувати за 100/24h). 95 з запасом у 5.
 SAUCE_DAILY_LIMIT = int(os.getenv("SAUCE_DAILY_LIMIT", "95"))
 SAUCE_WINDOW_SEC = int(os.getenv("SAUCE_WINDOW_SEC", str(24 * 3600)))
 
-# Discord
 DISCORD_OK = os.getenv("DISCORD_WEBHOOK_OK", "")
 DISCORD_MOD = os.getenv("DISCORD_WEBHOOK_MOD", "")
 
-# Logging
-LOGDIR = Path("logs")
-LOGDIR.mkdir(parents=True, exist_ok=True)
-_LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
-logging.basicConfig(
-    filename=LOGDIR / "telethon_bot.log",
-    level=logging.INFO,
-    format=_LOG_FORMAT,
+# Configure loguru format with trace_id
+logger.remove()
+logger.add(
+    sys.stderr, 
+    level="INFO", 
+    format="<green>{time:YYYY-MM-DD HH:mm:ss}</green> | <level>{level: <8}</level> | <cyan>{extra[trace_id]}</cyan> | <level>{message}</level>"
 )
-log = logging.getLogger("telethon_bot")
+logger.add(
+    "logs/bot.log", 
+    level="INFO", 
+    rotation="10 MB", 
+    serialize=True
+)
+logger.configure(extra={"trace_id": "SYS"})
 
-# Also log to console so it doesn't look "stuck"
-try:
-    _console = logging.StreamHandler()
-    _console.setLevel(logging.INFO)
-    _console.setFormatter(logging.Formatter(_LOG_FORMAT))
-    root_logger = logging.getLogger()
-    if not any(isinstance(h, logging.StreamHandler) for h in root_logger.handlers):
-        root_logger.addHandler(_console)
-except Exception:
-    pass
+# Migrate Python logging to loguru
+class InterceptHandler(logging.Handler):
+    def emit(self, record):
+        try:
+            level = logger.level(record.levelname).name
+        except ValueError:
+            level = record.levelno
+        frame, depth = logging.currentframe(), 2
+        while frame and frame.f_code.co_filename == logging.__file__:
+            frame = frame.f_back
+            depth += 1
+        logger.opt(depth=depth, exception=record.exc_info).log(level, record.getMessage())
 
-# Ensure dirs
+logging.basicConfig(handlers=[InterceptHandler()], level=0, force=True)
+
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
+class Context:
+    db: DatabaseSession
+    queue: QueueRepository
+    history: HistoryRepository
+    meta: MetaRepository
+    http_session: aiohttp.ClientSession
 
-def _redact(val: str) -> str:
-    v = (val or "").strip()
-    if not v:
-        return "<empty>"
-    if len(v) <= 8:
-        return "***"
-    return f"***{v[-4:]}"
-
-
-def preflight_print():
-    """Print a minimal, non-secret startup summary (helps when bot seems idle)."""
-    try:
-        from src.settings import SAUCE_API_KEY
-    except Exception:
-        SAUCE_API_KEY = ""
-
-    log.info("=== Preflight ===")
-    log.info("TELEGRAM_SOURCE_CHAT=%s", SOURCE_CHAT or "<empty>")
-    log.info("SESSION_FILE=%s", str(SESSION_FILE))
-    log.info("DOWNLOAD_DIR=%s", str(DOWNLOAD_DIR))
-    log.info("TG_QUEUE_DB=%s", str(DB_PATH))
-    log.info("DISCORD_WEBHOOK_OK=%s", _redact(DISCORD_OK))
-    log.info("DISCORD_WEBHOOK_MOD=%s", _redact(DISCORD_MOD))
-    log.info("SAUCE_API_KEY=%s", _redact(SAUCE_API_KEY))
-    log.info("BATCH_SIZE=%s BATCH_INTERVAL_HOURS=%s", BATCH_SIZE, BATCH_INTERVAL_HOURS)
-    log.info("SAUCE_GLOBAL_DELAY_SEC=%s FILTER_COOLDOWN_SEC=%s", SAUCE_GLOBAL_DELAY_SEC, FILTER_COOLDOWN)
-    log.info("=================")
-
-# ---- DB: processed messages + queue + meta ----
-def init_db(conn: sqlite3.Connection):
-    conn.execute("""
-      CREATE TABLE IF NOT EXISTS processed (
-        chat_id INTEGER,
-        msg_id INTEGER,
-        PRIMARY KEY(chat_id, msg_id)
-      )
-    """)
-    conn.execute("""
-      CREATE TABLE IF NOT EXISTS queue (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        file_path TEXT,
-        added_ts INTEGER
-      )
-    """)
-    conn.execute("""
-      CREATE TABLE IF NOT EXISTS meta (
-        k TEXT PRIMARY KEY,
-        v TEXT
-      )
-    """)
-    conn.commit()
-
-def meta_get(conn: sqlite3.Connection, key: str) -> Optional[str]:
-    row = conn.execute("SELECT v FROM meta WHERE k=?", (key,)).fetchone()
-    return row[0] if row else None
-
-def meta_set(conn: sqlite3.Connection, key: str, val: str):
-    conn.execute("REPLACE INTO meta(k, v) VALUES(?,?)", (key, val))
-    conn.commit()
-
-def mark_processed(conn: sqlite3.Connection, chat_id: int, msg_id: int):
-    conn.execute("INSERT OR IGNORE INTO processed(chat_id, msg_id) VALUES(?,?)", (chat_id, msg_id))
-    conn.commit()
-
-def is_processed(conn: sqlite3.Connection, chat_id: int, msg_id: int) -> bool:
-    cur = conn.execute("SELECT 1 FROM processed WHERE chat_id=? AND msg_id=? LIMIT 1", (chat_id, msg_id)).fetchone()
-    return cur is not None
-
-def enqueue_file(conn: sqlite3.Connection, path: str):
-    conn.execute("INSERT INTO queue(file_path, added_ts) VALUES(?,?)", (str(path), int(time.time())))
-    conn.commit()
-
-def dequeue_batch(conn: sqlite3.Connection, n: int) -> List[str]:
-    rows = conn.execute("SELECT id, file_path FROM queue ORDER BY id ASC LIMIT ?", (n,)).fetchall()
-    ids = [r[0] for r in rows]
-    paths = [r[1] for r in rows]
-    if ids:
-        conn.execute(f"DELETE FROM queue WHERE id IN ({','.join('?'*len(ids))})", ids)
-        conn.commit()
-    return paths
-
-def queue_size(conn: sqlite3.Connection) -> int:
-    r = conn.execute("SELECT COUNT(*) FROM queue").fetchone()
-    return int(r[0])
+ctx = Context()
 
 # ---- Sauce throttle with global pause ----
 class SauceThrottle:
@@ -168,21 +96,19 @@ class SauceThrottle:
         self.max = max_delay
         self._backoff = 0.0
         self._next_ok_at = 0.0
-        self._sem = asyncio.Semaphore(1)  # 1 запит до фільтра одночасно
+        self._sem = asyncio.Semaphore(1)
 
-        # NEW: параметризована добова квота (ковзне вікно)
         self.daily_limit = SAUCE_DAILY_LIMIT
         self.window_sec = SAUCE_WINDOW_SEC
         self.requests = []
 
     def enforce_daily_limit(self):
         now = time.time()
-        # чистимо старі таймстемпи за межами 24h вікна
         self.requests = [t for t in self.requests if now - t < self.window_sec]
         if len(self.requests) >= self.daily_limit:
             next_ok = self.requests[0] + self.window_sec
             wait_for = max(0, next_ok - now)
-            log.warning("[SAUCE] Daily limit hit, sleeping for %.2fh", wait_for / 3600.0)
+            logger.warning(f"[SAUCE] Daily limit hit, sleeping for {wait_for / 3600.0:.2f}h")
             time.sleep(wait_for)
         self.requests.append(now)
 
@@ -212,19 +138,16 @@ class SauceThrottle:
 
 sauce_gate = SauceThrottle(SAUCE_BACKOFF_BASE, SAUCE_BACKOFF_MAX)
 
-# ---- Filtering wrapper (sync function is in filter_core) ----
+# ---- Filtering wrapper ----
 async def run_filter(path: str):
     await sauce_gate.acquire()
     try:
         for attempt in range(1, SAUCE_RETRIES + 1):
             await sauce_gate.wait()
-
-            # NEW: ковзна добова квота (95/24h за замовчуванням)
             await asyncio.to_thread(sauce_gate.enforce_daily_limit)
-
-            # NEW: глобальна пауза між зверненнями до SauceNAO (~15 хв + джитер)
+            
             delay = SAUCE_GLOBAL_DELAY_SEC + random.uniform(1.0, 5.0)
-            log.info("[SAUCE] Global delay before request: %.1fs", delay)
+            logger.info(f"[SAUCE] Global delay before request: {delay:.1f}s")
             await asyncio.sleep(delay)
 
             try:
@@ -233,15 +156,13 @@ async def run_filter(path: str):
                 await asyncio.sleep(FILTER_COOLDOWN + random.uniform(0.05, 0.35))
                 return res
             except SauceQuotaError as sqe:
-                # Квота SauceNAO: переходимо в “глобальну паузу”, як і для 429
-                log.warning("Sauce quota hit for %s: %s. Backing off...", path, sqe)
+                logger.warning(f"Sauce quota hit for {path}: {sqe}. Backing off...")
                 sauce_gate.on_429()
-                # Перетворимо в контрольовану помилку, щоб crawl_channel не маркував message як processed
                 raise RuntimeError("sauce_temp_block")
             except HTTPError as he:
                 code = getattr(he.response, "status_code", None)
                 if code == 429:
-                    log.warning("429 on %s (attempt %s/%s). Backing off...", path, attempt, SAUCE_RETRIES)
+                    logger.warning(f"429 on {path} (attempt {attempt}/{SAUCE_RETRIES}). Backing off...")
                     sauce_gate.on_429()
                     continue
                 raise
@@ -249,263 +170,252 @@ async def run_filter(path: str):
         sauce_gate.release()
     raise RuntimeError("sauce_temp_block")
 
+# ---- Batch sender task ----
+async def batch_sender_task():
+    """Reads from QueueRepository and sends batches asynchronously."""
+    last_send = 0.0
+    interval_sec = BATCH_INTERVAL_HOURS * 3600.0
+    
+    while True:
+        try:
+            now = time.time()
+            if not DISCORD_OK:
+                await asyncio.sleep(60.0)
+                continue
+                
+            batch = ctx.queue.get_pending_batch(BATCH_SIZE)
+            
+            if batch and ((now - last_send) >= interval_sec or len(batch) >= BATCH_SIZE):
+                logger.info(f"Sending batch of {len(batch)} files to Discord")
+                
+                for item in batch:
+                    file_path = item["file_path"]
+                    item_id = item["id"]
+                    trace_id = f"Q{item_id}_{uuid.uuid4().hex[:4]}"
 
-# ---- Download media helper ----
-async def download_media_and_return_path(client: TelegramClient, message, dest_dir: Path) -> Optional[Path]:
-    """
-    Качає медіа з повідомлення. Якщо file_reference протух —
-    перевитягуємо свіже повідомлення і пробуємо ще раз.
-    Відсікаємо view-once / TTL медіа, бо їх качати не можна.
-    """
-    # 1) миттєва перевірка на самознищуване медіа
+                    with logger.contextualize(trace_id=trace_id):
+                        try:
+                            ok, error_msg = await send_file(ctx.http_session, DISCORD_OK, "", file_path)
+                            if ok:
+                                ctx.queue.mark_sent(item_id)
+                                logger.info(f"Successfully sent {file_path} (ID: {item_id})")
+                            else:
+                                ctx.queue.mark_failed(item_id, str(error_msg))
+                                logger.warning(f"Failed to send {file_path}. Returned to queue. Error: {error_msg}")
+
+                        except Exception as e:
+                            ctx.queue.mark_failed(item_id, str(e))
+                            logger.exception(f"Exception while sending {file_path}")
+
+                    last_send = now
+            await asyncio.sleep(10.0)
+        except Exception as e:
+            logger.exception(f"batch_sender failed: {e}")
+            await asyncio.sleep(10.0)
+
+# ---- Helper ----
+async def download_media_safe(client: TelegramClient, message, dest_dir: Path) -> Optional[Path]:
     try:
         media = getattr(message, "media", None)
         ttl = getattr(media, "ttl_seconds", None)
-        if ttl:  # view-once / тимчасові
-            log.info("Skip TTL media (msg_id=%s, ttl=%s)", getattr(message, "id", "?"), ttl)
+        if ttl:
             return None
     except Exception:
         pass
 
-    # 2) до 3 спроб із рефрешем file_reference
     attempts = 0
     while attempts < 3:
         attempts += 1
         try:
-            fn = await client.download_media(message, file=dest_dir)
-            if not fn:
-                return None
-            return Path(fn)
+            fn = await client.download_media(message, file=str(dest_dir))
+            return Path(str(fn)) if fn else None
         except FileReferenceExpiredError:
-            # освіжаємо повідомлення і повторюємо
             try:
-                # витягнути peer для get_messages
                 peer = getattr(message, "peer_id", None) or getattr(message, "chat_id", None)
-                if peer is None:
-                    # запасний варіант: з entity всередині message
+                if not peer:
                     peer = getattr(message, "input_chat", None) or getattr(message, "to_id", None)
-
+                
                 fresh = await client.get_messages(peer, ids=getattr(message, "id", None))
                 if not fresh:
-                    log.warning("File reference expired and failed to refetch msg_id=%s", getattr(message, "id", "?"))
                     return None
-                message = fresh  # оновили посилання
-                log.info("Refreshed message for expired file_reference (msg_id=%s, attempt=%s)", getattr(message, "id", "?"), attempts)
+                message = fresh[0] if isinstance(fresh, list) else fresh
                 continue
-            except Exception as e:
-                log.exception("Refetch after FileReferenceExpiredError failed: %s", e)
+            except Exception:
                 return None
-        except Exception as e:
-            log.exception("download_media failed: %s", e)
+        except Exception:
             return None
-
-    # якщо всі спроби згоріли
-    log.warning("download_media exhausted retries for msg_id=%s", getattr(message, "id", "?"))
     return None
 
-# ---- Batch sender task ----
-async def batch_sender_task(conn: sqlite3.Connection):
-    """
-    Кожні BATCH_INTERVAL_HOURS відправляє до BATCH_SIZE файлів у Discord.
-    Якщо в черзі >= BATCH_SIZE — відправляє одразу (але не частіше ніж інтервал).
-    """
-    last_send = 0.0
-    interval_sec = BATCH_INTERVAL_HOURS * 3600.0
+# ---- Message Processor Helper ----
+async def process_single_message(client: TelegramClient, msg, source_entity):
+    if not msg or not getattr(msg, "id", None):
+        return
+    
+    chat_id = getattr(msg.to_id, "channel_id", None) or (msg.chat_id or (source_entity.id if hasattr(source_entity, "id") else 0))
+    msg_id = getattr(msg, "id", 0)
+
+    if ctx.history.is_processed(chat_id, msg_id):
+        return
+
+    has_image = False
+    if msg.photo:
+        has_image = True
+    elif msg.document:
+        mtype = getattr(msg.document, "mime_type", "")
+        if mtype.startswith("image/"):
+            has_image = True
+
+    if not has_image:
+        ctx.history.mark_processed(chat_id, msg_id)
+        return
+
+    path = await download_media_safe(client, msg, DOWNLOAD_DIR)
+    if not path:
+        ctx.history.mark_processed(chat_id, msg_id)
+        return
+
+    try:
+        result = await run_filter(str(path))
+        
+        decision = result.get("decision", {})
+        allow = decision.get("allow", True)
+        ext_urls = result.get("ext_urls", [])
+
+        if not ext_urls:
+            allow = False
+            logger.info(f"Skipped {path} (msg={msg_id}): no matches")
+
+        if allow:
+            ctx.queue.enqueue(str(path))
+            logger.info(f"Enqueued {path} (msg={msg_id})")
+        else:
+            reason = decision.get("reason", "Unknown")
+            logger.info(f"Blocked {path} (msg={msg_id}) -> {reason}")
+            if DISCORD_MOD:
+                await send_text(ctx.http_session, DISCORD_MOD, f"⛔ Blocked\nReason: {reason}\nSource msg_id: {msg_id}")
+
+        ctx.history.mark_processed(chat_id, msg_id)
+
+    except RuntimeError as e:
+        if str(e) == "sauce_temp_block":
+            pause_until = time.time() + max(SAUCE_BACKOFF_BASE, 60.0)
+            ctx.meta.set_value("sauce_pause_until", str(pause_until))
+            return
+        else:
+            ctx.history.mark_processed(chat_id, msg_id)
+    except Exception as e:
+        logger.error(f"Filter failed for {path}: {e}")
+        ctx.history.mark_processed(chat_id, msg_id)
+
+
+# ---- Catch-up Worker ----
+async def catchup_worker(client: TelegramClient, source: str):
+    """Parses older messages using cursor pagination from DB."""
+    entity = await client.get_entity(source)
+    if isinstance(entity, list):
+        entity = entity[0]
+    cursor_key = f"cursor_{getattr(entity, 'id', source)}"
+    
     while True:
         try:
+            pause_until = float(ctx.meta.get_value("sauce_pause_until") or "0")
             now = time.time()
-            size = queue_size(conn)
-            log.debug("Batch sender idle: queue_size=%s last_send_age=%.1fs", size, (now - last_send) if last_send else -1.0)
-            if size >= BATCH_SIZE or (size > 0 and (now - last_send) >= interval_sec):
-                batch = dequeue_batch(conn, BATCH_SIZE)
-                if batch:
-                    log.info("Sending batch of %s files to Discord", len(batch))
-                    for p in batch:
-                        try:
-                            if DISCORD_OK:
-                                ok = await asyncio.to_thread(send_file, DISCORD_OK, "", p)
-                                if not ok:
-                                    log.warning("Discord send_file returned False for %s", p)
-                            else:
-                                log.info("DISCORD_WEBHOOK_OK not set; skipping send for %s", p)
-                        except Exception as e:
-                            log.exception("Failed to send %s to Discord: %s", p, e)
-                    last_send = now
-            await asyncio.sleep(10.0)
-        except Exception as e:
-            log.exception("batch_sender failed: %s", e)
-            await asyncio.sleep(10.0)
-
-# ---- Main crawling and processing ----
-async def crawl_channel(client: TelegramClient, conn: sqlite3.Connection, source: str):
-    """
-    Проходить усю історію від найстарішого до найновішого.
-    Завантажує фото, фільтрує, кладе дозволені у чергу. При 429 ставить глобальну паузу.
-    """
-    # Check global pause
-    try:
-        pause_until = float(meta_get(conn, "sauce_pause_until") or "0")
-    except Exception:
-        pause_until = 0.0
-    now = time.time()
-    if pause_until > now:
-        sleep_for = min(900.0, pause_until - now)
-        log.warning("Sauce paused until %.0f, sleeping for %.1fs", pause_until, sleep_for)
-        await asyncio.sleep(sleep_for)
-
-    # Resolve entity
-    entity = await client.get_entity(source)
-    log.info("Start iter_messages for %s", source)
-
-    async for msg in client.iter_messages(entity, limit=None, reverse=True):
-        try:
-            if not msg or not getattr(msg, "id", None):
+            if pause_until > now:
+                await asyncio.sleep(min(900.0, pause_until - now))
                 continue
-            chat_id = getattr(msg.to_id, "channel_id", None) or (msg.chat_id or (entity.id if hasattr(entity, 'id') else None))
-            if chat_id is None:
-                chat_id = getattr(entity, "id", None) or 0
-
-            if is_processed(conn, chat_id, msg.id):
-                continue
-
-            # Detect images
-            has_image = False
-            if msg.photo:
-                has_image = True
-            elif msg.document:
-                mtype = getattr(msg.document, "mime_type", "") or ""
-                if mtype.startswith("image/"):
-                    has_image = True
-
-            if not has_image:
-                mark_processed(conn, chat_id, msg.id)
-                continue
-
-            # Download
-            path = await download_media_and_return_path(client, msg, DOWNLOAD_DIR)
-            if not path:
-                mark_processed(conn, chat_id, msg.id)
-                continue
-
-            # Filter
-            try:
-                result = await run_filter(str(path))
-                try:
-                    lims = (result or {}).get("sauce_limits") or {}
-                    if lims:
-                        log.info(
-                            "Sauce quota: short %s/%s, long %s/%s, acct=%s, status=%s, min_sim=%s",
-                            lims.get("short_remaining"), lims.get("short_limit"),
-                            lims.get("long_remaining"), lims.get("long_limit"),
-                            lims.get("account_type"), lims.get("status"),
-                            lims.get("minimum_similarity"),
-                        )
-                except Exception:
-                    pass
-            except RuntimeError as e:
-                if str(e) == "sauce_temp_block":
-                    pause_until = time.time() + max(SAUCE_BACKOFF_BASE, 60.0)
-                    meta_set(conn, "sauce_pause_until", str(pause_until))
-                    log.warning("Sauce temp block, pausing until %.0f", pause_until)
-                    return
-                else:
-                    log.exception("Unexpected runtime filter error for %s: %s", path, e)
-                    mark_processed(conn, chat_id, msg.id)
-                    continue
-            except HTTPError as he:
-                log.exception("HTTP error for %s: %s", path, he)
-                mark_processed(conn, chat_id, msg.id)
-                continue
-            except SauceQuotaError as qe:
-                # 200 OK, але всередині квота — ставимо коротку глобальну паузу (30с за замовчуванням)
-                pause_until = time.time() + max(qe.retry_after, SAUCE_BACKOFF_BASE, 30.0)
-                meta_set(conn, "sauce_pause_until", str(pause_until))
-                log.warning("Sauce quota hit (short_rem=%s,long_rem=%s). Pausing until %.0f",
-                            qe.short_remaining, qe.long_remaining, pause_until)
-                # НЕ позначаємо processed — повернемося до цього msg наступним колом
-                return
-            except Exception as e:
-                log.exception("Filter failed for %s: %s", path, e)
-                mark_processed(conn, chat_id, msg.id)
-                continue
-
-            decision = result.get("decision", {})
-            allow = decision.get("allow", True)
-            ext_urls = result.get("ext_urls", [])
-
-            if not ext_urls:
-                allow = False
-                log.info("Skipped %s (msg=%s): no matches on SauceNAO", path, msg.id)
-
-            if allow:
-                enqueue_file(conn, str(path))
-                log.info("Enqueued %s (msg=%s) -> allowed", path, msg.id)
+                
+            last_scanned_str = ctx.meta.get_value(cursor_key)
+            last_scanned = int(last_scanned_str) if last_scanned_str else 0
+            
+            logger.info(f"[CATCH-UP] Scanning {source} before msg_id={last_scanned if last_scanned else 'Latest'}")
+            
+            if last_scanned > 0:
+                iter_call = client.iter_messages(entity, limit=100, max_id=last_scanned)
             else:
-                log.info("Blocked %s (msg=%s) -> %s", path, msg.id, decision.get("reason"))
-                if DISCORD_MOD:
-                    msg_text = f"⛔ Blocked\nReason: {decision.get('reason')}\nSource msg_id: {msg.id}"
-                    await asyncio.to_thread(send_text_safe, DISCORD_MOD, msg_text)
+                iter_call = client.iter_messages(entity, limit=100, reverse=True) # Starting fresh from old if no cursor
 
-            mark_processed(conn, chat_id, msg.id)
-
+            found_any = False
+            async for msg in iter_call:
+                found_any = True
+                trace_id = f"CT{getattr(msg, 'id', 0)}_{uuid.uuid4().hex[:4]}"
+                with logger.contextualize(trace_id=trace_id):
+                    await process_single_message(client, msg, entity)
+                ctx.meta.set_value(cursor_key, str(getattr(msg, "id", 0)))
+                
+            if not found_any:
+                logger.info("[CATCH-UP] Fully caught up (no more old messages). Sleeping for 1 hour.")
+                await asyncio.sleep(3600)
+            
         except Exception as e:
-            log.exception("Error processing msg %s: %s", getattr(msg, "id", "<no id>"), e)
-            try:
-                chat_id = chat_id if 'chat_id' in locals() else 0
-                mark_processed(conn, chat_id, msg.id)
-            except Exception:
-                pass
+            logger.error(f"Catch-up worker error: {e}")
+            await asyncio.sleep(60)
 
-def send_text_safe(webhook: str, text: str):
+# ---- Health / Metrics Server ----
+async def health_endpoint(request: web.Request) -> web.Response:
     try:
-        return send_text(webhook, text)
+        queue_stats = ctx.queue.get_stats()
+        processed = ctx.history.get_total_processed()
+        return web.json_response({
+            "status": "ok",
+            "bot_alive": True,
+            "metrics": {
+                "processed_messages": processed,
+                "queue": queue_stats
+            }
+        })
     except Exception as e:
-        log.exception("send_text failed: %s", e)
-        return False
+        return web.json_response({"status": "error", "error": str(e)}, status=500)
 
-# send_text імпортуємо після визначення send_text_safe (на випадок циклів)
-try:
-    from src.discord_notify import send_text
-except Exception:
-    def send_text(*a, **k):
-        log.warning("discord_notify.send_text not available")
-        return False
+async def start_health_server():
+    app = web.Application()
+    app.router.add_get('/health', health_endpoint)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    
+    port = int(os.getenv("HEALTH_PORT", "8080"))
+    site = web.TCPSite(runner, '0.0.0.0', port)
+    await site.start()
+    logger.info(f"Health and metrics server started on port {port}")
 
-# ---- Entrypoint ----
 async def main():
-    preflight_print()
-
     if not API_ID or not API_HASH:
-        print("TELEGRAM_API_ID / TELEGRAM_API_HASH not set in env")
+        logger.error("TELEGRAM_API_ID / TELEGRAM_API_HASH missing.")
         return
 
-    if not SOURCE_CHAT:
-        print("TELEGRAM_SOURCE_CHAT not set in env")
-        return
-
-    if not (DISCORD_OK or DISCORD_MOD):
-        log.warning("No Discord webhooks set (DISCORD_WEBHOOK_OK / DISCORD_WEBHOOK_MOD). Bot will run but nothing will be sent to Discord.")
+    ctx.db = DatabaseSession(DB_PATH)
+    ctx.queue = QueueRepository(ctx.db)
+    ctx.history = HistoryRepository(ctx.db)
+    ctx.meta = MetaRepository(ctx.db)
+    
+    ctx.http_session = aiohttp.ClientSession()
 
     client = TelegramClient(str(SESSION_FILE), API_ID, API_HASH)
-    await client.start()
-    print("Telethon client started")
+    await client.start() # type: ignore
+    logger.info("Telethon client authorized and connected.")
 
-    conn = sqlite3.connect(str(DB_PATH))
-    init_db(conn)
+    asyncio.create_task(start_health_server())
+    asyncio.create_task(batch_sender_task())
+    asyncio.create_task(catchup_worker(client, SOURCE_CHAT))
 
-    asyncio.create_task(batch_sender_task(conn))
+    @client.on(events.NewMessage(chats=SOURCE_CHAT))
+    async def live_handler(event):
+        trace_id = f"TL{event.message.id}_{uuid.uuid4().hex[:4]}"
+        with logger.contextualize(trace_id=trace_id):
+            logger.info(f"[LIVE] New message received: {event.message.id}")
+            try:
+                entity = await client.get_entity(SOURCE_CHAT)
+                if isinstance(entity, list):
+                    entity = entity[0]
+                await process_single_message(client, event.message, entity)
+            except Exception as e:
+                logger.error(f"Live event error: {e}")
 
-    # Вічний цикл проходів: якщо отримали глобальну паузу — crawl повертається,
-    # і ми зайдемо знову після короткої затримки.
-    while True:
-        try:
-            await crawl_channel(client, conn, SOURCE_CHAT)
-        except Exception as e:
-            log.exception("crawl_channel crashed: %s", e)
-        await asyncio.sleep(5.0)
+    logger.info("Started fully asynchronous pipeline (Bot + Queue + Catchup). Listening for updates...")
+    await client.run_until_disconnected() # type: ignore
+    await ctx.http_session.close()
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        print("Interrupted; exiting")
+        logger.warning("Interrupted by user. Exiting.")

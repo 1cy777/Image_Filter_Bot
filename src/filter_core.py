@@ -1,28 +1,33 @@
-# src/filter_core.py
+﻿# src/filter_core.py
 from __future__ import annotations
 from typing import Dict
 from urllib.parse import urlparse, parse_qs
-import re, time, logging
+import re, time
+from loguru import logger
 from requests import HTTPError
 
 from .settings import (
     SAUCE_API_KEY, GELBOORU_API_KEY, GELBOORU_USER_ID, SAUCE_SIM_THRESHOLD,
     YANDERE_BASE, YANDERE_RATE_DELAY_SEC,
+    DANBOORU_LOGIN, DANBOORU_API_KEY, DANBOORU_BASE,
     SAUCE_DEDUPE, SAUCE_HIDE, SAUCE_TESTMODE, SAUCE_NUMRES,
 )
 from .sauce_direct import SauceClient, SauceQuotaError
 from .gelbooru_client import GelbooruClient
 from .yandere_client import YandereClient
+from .danbooru_client import DanbooruClient
 from .policy_utils import split_lists_by_policy, filter_by_similarity
 
-log = logging.getLogger("telethon_bot")
+# Setup loguru (will use caller context)
+# `log` is an alias to `logger` for backward compatibility in this file
+log = logger
 
 def _log_quota(sc: SauceClient, where: str):
     try:
         q = sc.get_quota_snapshot() or {}
         log.info(
-            "Sauce quota [%s]: short %s/%s, long %s/%s, min_sim=%s, status=%s, "
-            "hide=%s, dedupe=%s, numres=%s, testmode=%s, retry_after=%s",
+            "Sauce quota [{}]: short {}/{}, long {}/{}, min_sim={}, status={}, "
+            "hide={}, dedupe={}, numres={}, testmode={}, retry_after={}",
             where,
             q.get("short_remaining"), q.get("short_limit"),
             q.get("long_remaining"),  q.get("long_limit"),
@@ -32,10 +37,59 @@ def _log_quota(sc: SauceClient, where: str):
             q.get("dedupe"),
             q.get("numres"),
             q.get("testmode"),
-            q.get("retry_after"),  # NEW
+            q.get("retry_after"),
         )
     except Exception:
         pass
+
+
+def parse_post_id(url: str, netloc: str) -> int | None:
+    """
+    Витягує числовий post id з відомих URL-форматів Gelbooru / Danbooru / Yande.re.
+    """
+    u = urlparse(url)
+    host = (u.netloc or "").split(":")[0].lower()
+    if netloc not in host:
+        return None
+
+    # Gelbooru
+    if "gelbooru.com" in host:
+        qs = parse_qs(u.query)
+        if "id" in qs:
+            try:
+                return int(qs["id"][0])
+            except Exception:
+                return None
+        m = re.search(r'/post(?:s)?[/0-9a-zA-Z]*(?:view|show)?[/=](\d+)', u.path)
+        if not m:
+            m = re.search(r'/post/(?:view|show)/(\d+)', u.path)
+        if not m:
+            m = re.search(r'/posts/(\d+)', u.path)
+            
+        if m:
+            return int(m.group(1))
+        return None
+
+    # Danbooru
+    if "danbooru.donmai.us" in host:
+        m = re.search(r'/posts/(\d+)', u.path)
+        if m:
+            return int(m.group(1))
+        return None
+
+    # Yande.re
+    if "yande.re" in host:
+        m = re.search(r'/post/show/(\d+)', u.path)
+        if m:
+            return int(m.group(1))
+        qs = parse_qs(u.query)
+        tags_q = (qs.get("tags") or [""])[0]
+        m2 = re.search(r'id:(\d+)', tags_q)
+        if m2:
+            return int(m2.group(1))
+        return None
+
+    return None
 
 def filter_image(source: str, is_file: bool) -> Dict:
     sc = SauceClient(
@@ -73,84 +127,102 @@ def filter_image(source: str, is_file: bool) -> Dict:
     if ext_urls:
         yd = YandereClient(base_url=YANDERE_BASE, rate_delay=YANDERE_RATE_DELAY_SEC)
         gb = GelbooruClient(api_key=GELBOORU_API_KEY, user_id=GELBOORU_USER_ID) if (GELBOORU_API_KEY and GELBOORU_USER_ID) else None
+        db = DanbooruClient(login=DANBOORU_LOGIN, api_key=DANBOORU_API_KEY, base_url=DANBOORU_BASE) if (DANBOORU_LOGIN and DANBOORU_API_KEY) else None
 
         for u in ext_urls:
-            pid = None
-            uu = urlparse(u)
-            host = (uu.netloc or "").split(":")[0].lower()
-            q = parse_qs(uu.query)
+            host = (urlparse(u).netloc or "").split(":")[0].lower()
 
-            # універсальні варіанти пошуку id
-            if "id" in q:
-                try:
-                    pid = int(q["id"][0])
-                except Exception:
-                    pid = None
-            if not pid:
-                m = re.search(r'/posts?[/=](\d+)', u)
-                if m:
-                    pid = int(m.group(1))
-            if not pid and "yande.re" in host:
-                m = re.search(r'/post/show/(\d+)', uu.path)
-                if m:
-                    pid = int(m.group(1))
-                elif "tags" in q:
-                    m2 = re.search(r'id:(\d+)', q.get("tags", [""])[0] or "")
-                    if m2:
-                        pid = int(m2.group(1))
-            if not pid:
-                continue
+            # ---- GELBOORU ----
+            if gb and "gelbooru.com" in host:
+                pid = parse_post_id(u, "gelbooru.com")
+                if pid:
+                    try:
+                        tags = gb.post_tags_by_id(pid)
+                        tags_accum.extend(tags)
+                        bad, grey = split_lists_by_policy(tags)
+                        if bad:
+                            decision = {
+                                "allow": False,
+                                "reason": "suspicious_tags_in_gelbooru",
+                                "found": bad,
+                                "trigger_url": u,
+                                "trigger_tags": tags[:50],
+                            }
+                            break
+                        elif grey and decision["allow"]:
+                            decision = {
+                                "allow": False,
+                                "reason": "greylist_review",
+                                "found": grey,
+                                "trigger_url": u,
+                                "trigger_tags": tags[:50],
+                            }
+                            break
+                    except Exception as e:
+                        log.warning("Gelbooru API error for {}: {}", u, e)
+                    time.sleep(0.4)
 
-            # витягуємо теги з відповідного сайту
-            if "gelbooru.com" in host and gb:
-                tags = gb.post_tags_by_id(pid)
-                tags_accum.extend(tags)
-                bad, grey = split_lists_by_policy(tags)
-                if bad:
-                    decision = {
-                        "allow": False,
-                        "reason": "suspicious_tags_in_gelbooru",
-                        "found": bad,
-                        "trigger_url": u,
-                        "trigger_tags": tags[:50],
-                    }
-                    break
-                elif grey and decision["allow"]:
-                    decision = {
-                        "allow": False,
-                        "reason": "greylist_review",
-                        "found": grey,
-                        "trigger_url": u,
-                        "trigger_tags": tags[:50],
-                    }
-                    break
-                time.sleep(0.5)
+            # ---- DANBOORU ----
+            elif db and "danbooru.donmai.us" in host:
+                pid = parse_post_id(u, "danbooru.donmai.us")
+                if pid:
+                    try:
+                        tags = db.post_tags_by_id(pid)
+                        tags_accum.extend(tags)
+                        bad, grey = split_lists_by_policy(tags)
+                        if bad:
+                            decision = {
+                                "allow": False,
+                                "reason": "suspicious_tags_in_danbooru",
+                                "found": bad,
+                                "trigger_url": u,
+                                "trigger_tags": tags[:50],
+                            }
+                            break
+                        elif grey and decision["allow"]:
+                            decision = {
+                                "allow": False,
+                                "reason": "greylist_review",
+                                "found": grey,
+                                "trigger_url": u,
+                                "trigger_tags": tags[:50],
+                            }
+                            break
+                    except Exception as e:
+                        log.warning("Danbooru API error for {}: {}", u, e)
+                    time.sleep(0.2)
 
+            # ---- YANDERE ----
             elif "yande.re" in host:
-                tags = yd.post_tags_by_id(pid)
-                tags_accum.extend(tags)
-                bad, grey = split_lists_by_policy(tags)
-                if bad:
-                    decision = {
-                        "allow": False,
-                        "reason": "suspicious_tags_in_yandere",
-                        "found": bad,
-                        "trigger_url": u,
-                        "trigger_tags": tags[:50],
-                    }
-                    break
-                elif grey and decision["allow"]:
-                    decision = {
-                        "allow": False,
-                        "reason": "greylist_review",
-                        "found": grey,
-                        "trigger_url": u,
-                        "trigger_tags": tags[:50],
-                    }
-                    break
-                time.sleep(max(0.3, YANDERE_RATE_DELAY_SEC))
+                pid = parse_post_id(u, "yande.re")
+                if pid:
+                    try:
+                        tags = yd.post_tags_by_id(pid)
+                        tags_accum.extend(tags)
+                        bad, grey = split_lists_by_policy(tags)
+                        if bad:
+                            decision = {
+                                "allow": False,
+                                "reason": "suspicious_tags_in_yandere",
+                                "found": bad,
+                                "trigger_url": u,
+                                "trigger_tags": tags[:50],
+                            }
+                            break
+                        elif grey and decision["allow"]:
+                            decision = {
+                                "allow": False,
+                                "reason": "greylist_review",
+                                "found": grey,
+                                "trigger_url": u,
+                                "trigger_tags": tags[:50],
+                            }
+                            break
+                    except Exception as e:
+                        log.warning("Yandere API error for {}: {}", u, e)
+                    time.sleep(max(0.2, YANDERE_RATE_DELAY_SEC))
 
-    # Фолбек: шукаємо патерни в метаданих SauceNAO
+    # Fallback
     if decision["allow"]:
         blob = " ".join([
             *(str(r.get("title") or "") for r in sn_results),
@@ -173,6 +245,5 @@ def filter_image(source: str, is_file: bool) -> Dict:
         "decision": decision,
         "tags_found": sorted(set(tags_accum)),
         "ext_urls": ext_urls,
-        # NEW: повертаємо снапшот квоти для telethon_bot
         "sauce_limits": sc.get_quota_snapshot(),
     }
