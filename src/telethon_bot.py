@@ -327,22 +327,27 @@ async def catchup_worker(client: TelegramClient, source: str):
             last_scanned_str = ctx.meta.get_value(cursor_key)
             last_scanned = int(last_scanned_str) if last_scanned_str else 0
             
-            logger.info(f"[CATCH-UP] Scanning {source} before msg_id={last_scanned if last_scanned else 'Latest'}")
-            
-            if last_scanned > 0:
-                iter_call = client.iter_messages(entity, limit=100, max_id=last_scanned)
-            else:
-                iter_call = client.iter_messages(entity, limit=100, reverse=True) # Starting fresh from old if no cursor
+            logger.info(f"[CATCH-UP] Scanning {source} after msg_id={last_scanned}")
+
+            # min_id retrieves messages chronologically after the last_scanned id.
+            iter_call = client.iter_messages(entity, limit=100, reverse=True, min_id=last_scanned)
 
             found_any = False
+            highest_id_in_batch = last_scanned
+
             async for msg in iter_call:
                 found_any = True
-                trace_id = f"CT{getattr(msg, 'id', 0)}_{uuid.uuid4().hex[:4]}"
+                msg_id = getattr(msg, 'id', 0)
+                if msg_id > highest_id_in_batch:
+                    highest_id_in_batch = msg_id
+
+                trace_id = f"CT{msg_id}_{uuid.uuid4().hex[:4]}"
                 with logger.contextualize(trace_id=trace_id):
                     await process_single_message(client, msg, entity)
-                ctx.meta.set_value(cursor_key, str(getattr(msg, "id", 0)))
-                
-            if not found_any:
+
+            if found_any and highest_id_in_batch > last_scanned:
+                ctx.meta.set_value(cursor_key, str(highest_id_in_batch))
+            else:
                 logger.info("[CATCH-UP] Fully caught up (no more old messages). Sleeping for 1 hour.")
                 await asyncio.sleep(3600)
             
