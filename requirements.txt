@@ -1,4 +1,4 @@
-requests>=2.32.3
+requests>=2.33.1
 beautifulsoup4>=4.12
 lxml>=4.9
 python-dotenv>=1.0
